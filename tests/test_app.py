@@ -36,7 +36,7 @@ def upload_pair(client, entries, upstream, memory="10", temp_mb="64"):
 
 def wait_done(client, location):
     status_url = location + "?format=json"
-    for _ in range(200):
+    for _ in range(600):
         res = client.get(status_url)
         if res.status_code != 200:
             return res

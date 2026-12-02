@@ -22,8 +22,10 @@
     {% endif %}
 
     <dl class="stats" id="stats">
-      <div><dt>临时盘峰值</dt><dd id="temp-peak">{{ run.temp_peak_human }}</dd></div>
+      <div><dt>临时盘峰值（实际占用）</dt><dd id="temp-peak">{{ run.temp_peak_human }}</dd></div>
+      <div><dt>当前占用</dt><dd id="temp-used">{{ run.temp_used_human }}</dd></div>
       <div><dt>临时盘上限</dt><dd id="temp-limit">{{ run.temp_limit_human }}</dd></div>
+      <div><dt>受阻阶段</dt><dd id="blocked-stage" class="danger">{{ run.blocked_stage_label or "—" }}</dd></div>
       <div><dt>内存记录数上限</dt><dd id="memory-records">{{ run.memory_records }}</dd></div>
       <div><dt>结果大小</dt><dd id="result-size">{{ run.result_human }}</dd></div>
       <div><dt>入口行数</dt><dd id="entry-rows">{{ run.stats.entry_rows or 0 }}</dd></div>
@@ -62,7 +64,9 @@
         if (phase) phase.textContent = data.error ? "失败" : (data.done ? "完成" : data.phase);
         const set = (key, value) => { const el = document.getElementById(key); if (el) el.textContent = value; };
         set("temp-peak", data.temp_peak_human);
+        set("temp-used", data.temp_used_human);
         set("temp-limit", data.temp_limit_human);
+        set("blocked-stage", data.blocked_stage_label || "—");
         set("memory-records", data.memory_records);
         set("result-size", data.result_human);
         set("entry-rows", data.stats.entry_rows || 0);

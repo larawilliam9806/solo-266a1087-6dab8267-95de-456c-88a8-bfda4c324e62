@@ -8,6 +8,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from flask import (
@@ -22,7 +23,17 @@ from flask import (
 from werkzeug.exceptions import RequestEntityTooLarge
 
 import joinlog
-from joinlog import Config, InputError, JoinEngine, TempSpaceExceeded, human_bytes
+from joinlog import (
+    Config,
+    Budget,
+    InputError,
+    JoinEngine,
+    STAGE_RESULT,
+    STAGE_UPLOAD,
+    TempSpaceExceeded,
+    human_bytes,
+    stage_label,
+)
 
 DEFAULT_MEMORY_RECORDS = 100_000
 DEFAULT_TEMP_MB = 256
@@ -38,6 +49,7 @@ class RunState:
     phase: str = "queued"
     done: bool = False
     error: str | None = None
+    blocked_stage: str | None = None
     stats: dict[str, int] = field(default_factory=dict)
     result_bytes: int = 0
     temp_peak: int = 0
@@ -46,14 +58,21 @@ class RunState:
     started: float = field(default_factory=time.time)
     finished: float | None = None
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # Live readers wired to the engine's Budget so the progress page shows the
+    # measured occupancy/peak even while a long phase is running.
+    peak_provider: Callable[[], int] | None = field(default=None, repr=False,
+                                                    compare=False)
+    used_provider: Callable[[], int] | None = field(default=None, repr=False,
+                                                    compare=False)
 
     def snapshot(self) -> dict:
         with self.lock:
-            return {
+            snap = {
                 "id": self.id,
                 "phase": self.phase,
                 "done": self.done,
                 "error": self.error,
+                "blocked_stage": self.blocked_stage,
                 "stats": dict(self.stats),
                 "result_bytes": self.result_bytes,
                 "temp_peak": self.temp_peak,
@@ -62,10 +81,29 @@ class RunState:
                 "started": self.started,
                 "finished": self.finished,
                 "elapsed": round((self.finished or time.time()) - self.started, 2),
-                "result_human": human_bytes(self.result_bytes),
-                "temp_peak_human": human_bytes(self.temp_peak),
-                "temp_limit_human": human_bytes(self.temp_limit),
             }
+        # Providers walk the run directory; evaluate outside the state lock.
+        peak = snap["temp_peak"]
+        used = 0
+        if self.peak_provider is not None:
+            try:
+                peak = max(peak, int(self.peak_provider() or 0))
+            except Exception:
+                pass
+        if self.used_provider is not None:
+            try:
+                used = int(self.used_provider() or 0)
+            except Exception:
+                pass
+        snap["temp_peak"] = peak
+        snap["temp_used"] = used
+        snap["temp_peak_human"] = human_bytes(peak)
+        snap["temp_used_human"] = human_bytes(used)
+        snap["temp_limit_human"] = human_bytes(snap["temp_limit"])
+        snap["result_human"] = human_bytes(snap["result_bytes"])
+        snap["blocked_stage_label"] = stage_label(snap["blocked_stage"]) \
+            if snap["blocked_stage"] else ""
+        return snap
 
     def set(self, **kwargs) -> None:
         with self.lock:
@@ -202,10 +240,12 @@ def create_app(data_root: str | None = None) -> Flask:
         os.makedirs(run_dir, exist_ok=True)
         entry_path = os.path.join(run_dir, "entries.csv")
         upstream_path = os.path.join(run_dir, "upstream.csv")
+        # One budget for the whole run directory; both uploads are gated
+        # against the measured total before each chunk is written.
+        upload_budget = Budget(run_dir, cfg.temp_bytes)
         try:
-            # Uploads count against the temp budget; stop before crossing it.
-            saved = save_upload(entry, entry_path, cfg.temp_bytes)
-            saved += save_upload(upstream, upstream_path, cfg.temp_bytes - saved)
+            save_upload(entry, entry_path, upload_budget, STAGE_UPLOAD)
+            save_upload(upstream, upstream_path, upload_budget, STAGE_UPLOAD)
             # Werkzeug may have spooled oversized parts to its own temp dir,
             # outside the run directory; that copy is not ours to keep.
             _discard_upload_tempfiles(entry, upstream)
@@ -293,20 +333,23 @@ def _discard_upload_tempfiles(*storages) -> None:
             _remove_quiet(path)
 
 
-def save_upload(storage, destination: str, remaining: int) -> int:
-    """Copy an upload to the run directory, stopping before the budget is hit."""
+def save_upload(storage, destination: str, budget: Budget, stage: str) -> int:
+    """Copy an upload into the run directory under the shared budget gate.
+
+    Each chunk is checked against the *measured* directory occupancy before
+    it is written, so the upload can never push the run directory past the
+    cap and then fail.  Returns the number of bytes written.
+    """
     written = 0
     with open(destination, "wb") as out:
         while True:
             chunk = storage.stream.read(1 << 20)
             if not chunk:
                 break
-            written += len(chunk)
-            if written > remaining:
-                raise TempSpaceExceeded(
-                    "临时盘空间不足：上传需要超过剩余额度 %s" % human_bytes(max(0, remaining))
-                )
+            budget.reserve(len(chunk), stage)
             out.write(chunk)
+            out.flush()
+            written += len(chunk)
     return written
 
 
@@ -328,39 +371,66 @@ def run_join(registry: RunRegistry, run: RunState, cfg: Config,
              entry_path: str, upstream_path: str) -> None:
     """Worker thread: join, render, then atomically publish."""
     engine: JoinEngine | None = None
+    sampler: threading.Thread | None = None
+    sample_stop = threading.Event()
+
+    def sample_peak() -> None:
+        # Independent observer: the progress page must show the real measured
+        # high-water mark even while the worker is inside a long phase.
+        while not sample_stop.wait(0.2):
+            try:
+                if engine is not None:
+                    engine.budget.note()
+            except Exception:
+                pass
+
     try:
         run.set(phase="建立索引")
         # The engine's temp root is the run dir itself, so the uploaded
         # copies, the request index, the call spool and the not-yet-published
         # result all share (and are measured against) one budget.
         engine = JoinEngine(run.workdir, cfg)
+        run.peak_provider = lambda: engine.budget.peak if engine else 0
+        run.used_provider = lambda: engine.budget.measure() if engine else 0
+        sampler = threading.Thread(target=sample_peak, name="joinlog-peak",
+                                    daemon=True)
+        sampler.start()
+
         with open(entry_path, "rb") as fh:
             engine.load_entries(fh)
         engine.finish()
         run.set(phase="读取上游", stats=engine.stats.as_dict(),
-                temp_peak=engine.stats.temp_peak)
+                temp_peak=engine.budget.peak)
         with open(upstream_path, "rb") as fh:
             engine.load_upstream(fh)
         engine.finish()
         run.set(phase="写出结果", stats=engine.stats.as_dict(),
-                temp_peak=engine.stats.temp_peak)
+                temp_peak=engine.budget.peak)
 
         result_name = "result-%s.csv" % run.id
         result_tmp = os.path.join(run.workdir, result_name)
         result_bytes = 0
         with open(result_tmp, "wb") as out:
             for chunk in joinlog.iter_csv(engine):
-                # The unpublished result occupies the same temp budget.
-                engine.budget.charge(len(chunk))
+                # Gate the result append on the freshly measured remaining
+                # quota (which includes index growth); refuse before writing.
+                engine.budget.reserve(len(chunk), STAGE_RESULT)
                 result_bytes += len(chunk)
                 out.write(chunk)
+                out.flush()
                 progress = engine.stats.as_dict()
-                progress["temp_peak"] = max(progress["temp_peak"], engine.budget.peak)
-                run.set(stats=progress, result_bytes=result_bytes)
+                progress["temp_peak"] = max(progress["temp_peak"],
+                                            engine.budget.peak)
+                run.set(stats=progress, result_bytes=result_bytes,
+                        temp_peak=engine.budget.peak)
         engine.finish()
-        stats = engine.stats.as_dict()
-        peak = engine.stats.temp_peak
         engine.close()
+        # Final authoritative gate: after SQLite is closed/flushed, the sum
+        # of every file length in the run dir must still fit the shared cap
+        # before the result is moved out and published.
+        engine.budget.check(STAGE_RESULT)
+        stats = engine.stats.as_dict()
+        peak = max(engine.stats.temp_peak, engine.budget.peak)
 
         final_path = os.path.join(registry.published_dir, result_name)
         shutil.move(result_tmp, final_path)
@@ -376,32 +446,46 @@ def run_join(registry: RunRegistry, run: RunState, cfg: Config,
             "stats": stats,
         }
         registry.publish(meta)
-        run.set(done=True, phase="完成", stats=stats, result_bytes=result_bytes,
-                temp_peak=peak, finished=time.time())
+        # Terminal details are recorded now; the done flag is flipped only in
+        # finally() after the run directory has been removed, so a client that
+        # observes done can rely on staging being gone.
+        run.set(phase="完成", blocked_stage=None, stats=stats,
+                result_bytes=result_bytes, temp_peak=peak)
     except TempSpaceExceeded as exc:
-        run.set(done=True, phase="失败",
-                error="%s。本次运行的暂存已全部清理。" % exc,
+        peak = engine.budget.peak if engine is not None else 0
+        run.set(phase="失败", blocked_stage=exc.stage,
+                error="%s。本次运行的暂存已全部清理，上一份结果仍可下载。" % exc,
                 stats=engine.stats.as_dict() if engine else {},
-                temp_peak=engine.stats.temp_peak if engine else 0,
-                finished=time.time())
+                temp_peak=max(peak, engine.stats.temp_peak if engine else 0))
     except InputError as exc:
-        run.set(done=True, phase="失败",
+        run.set(phase="失败", blocked_stage=None,
                 error="输入文件无法处理：%s。本次运行的暂存已全部清理。" % exc,
                 stats=engine.stats.as_dict() if engine else {},
-                temp_peak=engine.stats.temp_peak if engine else 0,
-                finished=time.time())
+                temp_peak=engine.stats.temp_peak if engine else 0)
     except Exception as exc:  # pragma: no cover - defensive
-        run.set(done=True, phase="失败",
+        run.set(phase="失败", blocked_stage=None,
                 error="处理失败：%s。本次运行的暂存已全部清理。" % exc,
-                temp_peak=engine.stats.temp_peak if engine else 0,
-                finished=time.time())
+                temp_peak=engine.stats.temp_peak if engine else 0)
     finally:
+        sample_stop.set()
+        if sampler is not None:
+            sampler.join(timeout=1.0)
         if engine is not None:
-            engine.finish()
-            engine.close()
+            try:
+                engine.finish()
+            except Exception:
+                pass
+            try:
+                engine.close()
+            except Exception:
+                pass
+        run.peak_provider = None
+        run.used_provider = None
         # Nothing in the run dir is needed any more: the result (on success)
         # has already been moved out to the published directory.
         shutil.rmtree(run.workdir, ignore_errors=True)
+        # Publish the terminal state only after cleanup has completed.
+        run.set(done=True, finished=time.time())
 
 
 if __name__ == "__main__":  # pragma: no cover

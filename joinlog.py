@@ -11,9 +11,14 @@ Guarantees implemented here
   exceed that bound is spilled to disk and streamed back at render time, so it
   is returned in full, not truncated.  The request/call indexes live in SQLite
   with a small page cache.
-* **Bounded temp disk.**  Every byte written under the run directory is
-  charged before the write; SQLite's own pages are folded in by reconciling
-  with the measured directory size.  The high-water mark is reported.
+* **Bounded temp disk.**  The quota is the shared sum of the actual file
+  lengths under the run directory -- uploaded CSVs, ``index.sqlite`` (tables
+  and indexes), ``calls.spool`` and the unpublished result CSV.  Before every
+  application-controlled append/write the directory is re-measured and the
+  prospective total is checked against the remaining quota, so a write is
+  refused before its bytes hit disk; SQLite's own index pages are folded in by
+  checkpoints after schema creation, batch inserts and commits.  Refusals
+  carry the blocked stage.  The measured high-water mark is reported.
 * **Atomic publication.**  The result is rendered into the run directory (so
   it counts against the temp budget) and only then moved out.  A failed run
   raises before publishing, so callers can delete the run directory and keep
@@ -33,8 +38,55 @@ from dataclasses import dataclass
 from typing import BinaryIO, Iterator
 
 
+# Stages of one run that can hit the shared temp budget.  The Chinese labels
+# are shown on the progress/index pages so the blocked phase is explicit.
+STAGE_UPLOAD = "upload"    # saving the two uploaded CSVs into the run dir
+STAGE_INDEX = "index"      # SQLite request/call indexes growing
+STAGE_SPOOL = "spool"      # appending matched call payloads to calls.spool
+STAGE_RESULT = "result"    # rendering the unpublished result CSV
+STAGE_FINALIZE = "finalize"  # last pre-publish measurement
+STAGE_WRITE = "write"      # generic gated file write
+
+STAGE_LABELS: dict[str, str] = {
+    STAGE_UPLOAD: "上传文件",
+    STAGE_INDEX: "SQLite 索引",
+    STAGE_SPOOL: "调用暂存",
+    STAGE_RESULT: "结果写出",
+    STAGE_FINALIZE: "发布前校验",
+    STAGE_WRITE: "临时文件写入",
+}
+
+
+def stage_label(stage: str | None) -> str:
+    if not stage:
+        return ""
+    return STAGE_LABELS.get(stage, stage)
+
+
 class TempSpaceExceeded(Exception):
-    """The configured temp-disk budget would be overrun."""
+    """The configured temp-disk budget would be overrun.
+
+    ``stage`` names the run phase that was blocked (``upload`` / ``index`` /
+    ``spool`` / ``result`` / ``finalize``); the accounting fields carry the
+    measured occupancy and the write that did not fit.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str = STAGE_WRITE,
+        used: int = 0,
+        needed: int = 0,
+        remaining: int = 0,
+        limit: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.stage = stage
+        self.used = used
+        self.needed = needed
+        self.remaining = remaining
+        self.limit = limit
 
 
 class InputError(Exception):
@@ -96,57 +148,160 @@ def human_bytes(n: int | float) -> str:
 
 
 def dir_size(root: str) -> int:
+    """Sum the apparent file lengths (``st_size``) of everything under root.
+
+    This is the single source of truth for the shared temp quota: the uploaded
+    CSVs, ``index.sqlite`` (including its indexes), ``calls.spool`` and the
+    not-yet-published result CSV all live in the run directory and are counted
+    by their actual lengths.
+    """
     total = 0
-    for entry in os.scandir(root):
-        try:
-            if entry.is_file(follow_symlinks=False):
-                total += entry.stat(follow_symlinks=False).st_size
-            elif entry.is_dir(follow_symlinks=False):
-                total += dir_size(entry.path)
-        except OSError:
-            pass
+    try:
+        scanner = os.scandir(root)
+    except OSError:
+        return 0
+    with scanner:
+        for entry in scanner:
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    total += entry.stat(follow_symlinks=False).st_size
+                elif entry.is_dir(follow_symlinks=False):
+                    total += dir_size(entry.path)
+            except OSError:
+                pass
     return total
 
 
-class Budget:
-    """Byte accounting for one run directory.
+def format_budget_message(
+    stage: str,
+    *,
+    used: int,
+    limit: int,
+    needed: int = 0,
+    remaining: int | None = None,
+    already_over: bool = False,
+) -> str:
+    label = stage_label(stage)
+    cap = human_bytes(limit)
+    if already_over:
+        return (
+            "临时盘空间不足（受阻阶段：%s）：任务目录实际占用 %s，已超过共用上限 %s；"
+            "请调大临时盘上限或减少数据后重试"
+            % (label, human_bytes(used), cap)
+        )
+    if remaining is None:
+        remaining = max(0, limit - used)
+    return (
+        "临时盘空间不足（受阻阶段：%s）：任务目录已按文件长度合计占用 %s，"
+        "本次写入需要 %s，剩余额度仅 %s，共用上限 %s；请调大临时盘上限或减少数据后重试"
+        % (label, human_bytes(used), human_bytes(needed), human_bytes(remaining), cap)
+    )
 
-    Writes are charged before touching the disk, so a refusal happens before
-    the budget is overrun.  SQLite also writes under the directory behind our
-    back; :meth:`refresh` folds the measured size in and never lowers the
-    counter (charged bytes may still be in a userspace buffer).
+
+class Budget:
+    """Strict byte gate for one run directory's shared quota.
+
+    The authoritative occupancy is the measured sum of file lengths under the
+    run directory (see :func:`dir_size`), which automatically includes bytes
+    SQLite writes for its tables and indexes.  Every application-controlled
+    write (upload chunk, spool batch, result chunk) goes through :meth:`reserve`
+    *before* the bytes hit disk: the current occupancy is re-measured, the
+    prospective total is compared with the limit, and the write is refused
+    (with the blocked stage) rather than written past the cap.
+
+    SQLite's own page writes cannot be sized byte-by-byte, so after schema
+    creation, index/row batches and commits the engine calls :meth:`check` to
+    fold the measured index growth in and abort at the index stage if the cap
+    is crossed.  :meth:`note` is used by the progress sampler to record the
+    true high-water mark without enforcing.
     """
 
     def __init__(self, root: str, limit: int) -> None:
         self.root = root
         self.limit = limit
-        self.current = 0
         self.peak = 0
+        self._last_measured = 0
         self._lock = threading.Lock()
 
-    def charge(self, n: int) -> None:
-        if n <= 0:
-            return
-        with self._lock:
-            if self.current + n > self.limit:
-                raise TempSpaceExceeded(self.message(self.current + n))
-            self.current += n
-            self.peak = max(self.peak, self.current)
-
-    def refresh(self) -> None:
+    def measure(self) -> int:
         actual = dir_size(self.root)
+        self._last_measured = actual
+        return actual
+
+    def note(self, actual: int | None = None) -> int:
+        """Record a measured occupancy for the peak (never raises)."""
+        if actual is None:
+            actual = self.measure()
         with self._lock:
-            measured = max(actual, self.current)
-            if measured > self.limit:
-                raise TempSpaceExceeded(self.message(measured))
-            self.current = measured
-            self.peak = max(self.peak, measured)
+            if actual > self.peak:
+                self.peak = actual
+        return actual
+
+    def reserve(self, n: int, stage: str = STAGE_WRITE) -> int:
+        """Gate a write of exactly ``n`` bytes before it is performed.
+
+        Returns the projected total occupancy.  Raises
+        :class:`TempSpaceExceeded` (with ``stage``) when ``used + n`` would
+        exceed the limit; on refusal the measured current occupancy is still
+        recorded as the peak so the progress page reports what was reached.
+        """
+        if n <= 0:
+            return self.measure()
+        actual = self.measure()
+        with self._lock:
+            if actual > self.peak:
+                self.peak = actual
+            projected = actual + n
+            if actual > self.limit:
+                raise TempSpaceExceeded(
+                    format_budget_message(stage, used=actual, limit=self.limit,
+                                          already_over=True),
+                    stage=stage, used=actual, needed=n,
+                    remaining=self.limit - actual, limit=self.limit,
+                )
+            if projected > self.limit:
+                remaining = self.limit - actual
+                raise TempSpaceExceeded(
+                    format_budget_message(stage, used=actual, limit=self.limit,
+                                          needed=n, remaining=remaining),
+                    stage=stage, used=actual, needed=n,
+                    remaining=remaining, limit=self.limit,
+                )
+            if projected > self.peak:
+                self.peak = projected
+        return projected
+
+    def check(self, stage: str = STAGE_INDEX) -> int:
+        """Measure the directory and enforce the cap at a checkpoint.
+
+        Used after SQLite/index writes that are not gated byte-by-byte.  Raises
+        with ``stage`` if the measured total already crosses the limit.
+        """
+        actual = self.measure()
+        with self._lock:
+            if actual > self.peak:
+                self.peak = actual
+            if actual > self.limit:
+                raise TempSpaceExceeded(
+                    format_budget_message(stage, used=actual, limit=self.limit,
+                                          already_over=True),
+                    stage=stage, used=actual, needed=0,
+                    remaining=self.limit - actual, limit=self.limit,
+                )
+        return actual
+
+    # Backwards-compatible names for callers/tests written against the first
+    # implementation: charge() is now a pre-write measured gate, refresh() a
+    # measured checkpoint that enforces the cap.
+    def charge(self, n: int) -> None:
+        self.reserve(n, STAGE_WRITE)
+
+    def refresh(self, stage: str = STAGE_INDEX) -> None:
+        self.check(stage)
 
     def message(self, needed: int) -> str:
-        return "临时盘空间不足：需要约 %s，上限 %s" % (
-            human_bytes(needed),
-            human_bytes(self.limit),
-        )
+        return format_budget_message(STAGE_WRITE, used=self._last_measured,
+                                      limit=self.limit, needed=needed)
 
 
 # --- streaming CSV ---------------------------------------------------------
@@ -272,8 +427,10 @@ class JoinEngine:
         # Directory measurement walks the run dir; keep it off the hot path.
         self._refresh_every = 8192
         self._writes_since_refresh = 0
-        # Account for anything the caller already placed in the run dir.
-        self.budget.refresh()
+        # Account for anything the caller already placed in the run dir
+        # (the two uploaded CSVs in the web flow) before any index is built.
+        self.budget.check(STAGE_UPLOAD)
+        self.stats.temp_peak = self.budget.peak
 
     # -- request / call index ----------------------------------------------
     def _conn(self) -> sqlite3.Connection:
@@ -297,7 +454,15 @@ class JoinEngine:
             )
             conn.execute("CREATE INDEX calls_req ON calls(req)")
             self._db = conn
+            # Schema + the empty indexes already occupy real file length;
+            # fold them into the shared quota before inserting any rows.
+            self._checkpoint(STAGE_INDEX)
         return self._db
+
+    def _checkpoint(self, stage: str = STAGE_INDEX) -> None:
+        """Measure the run directory, enforce the cap and fold the peak."""
+        self.budget.check(stage)
+        self.stats.temp_peak = max(self.stats.temp_peak, self.budget.peak)
 
     def _begin(self) -> None:
         if not self._open_tx:
@@ -330,28 +495,29 @@ class JoinEngine:
     def _flush_buffer(self) -> None:
         if not self._buffer:
             return
-        # Record the high-water mark before the budget check can raise so a
-        # failed run still reports the peak it reached.
-        self.finish()
         rows = []
         batch_bytes = 0
         for req, payload in self._buffer:
             rows.append((req, self._spool_offset, len(payload)))
             self._spool_offset += len(payload)
             batch_bytes += len(payload)
-        # Charge the exact bytes first, then append them; the index rows are
-        # folded in by the next measured refresh.
-        self.budget.charge(batch_bytes)
+        # Gate the append against the REAL current file-length total, which
+        # already includes every SQLite index page committed by earlier
+        # batches.  This single measurement is the pre-write check; index
+        # growth from THIS batch is folded by the next batch's gate and by
+        # the phase-end checkpoints, so the hot path stays one directory walk
+        # per batch even with memory_records=1.  Refuse before writing.
+        self.budget.reserve(batch_bytes, STAGE_SPOOL)
         with open(self.spool_path, "ab") as out:
             for _req, payload in self._buffer:
                 out.write(payload)
+            out.flush()
         self._begin()
         self._conn().executemany(
             "INSERT INTO calls(req, off, len) VALUES(?,?,?)", rows
         )
         self.stats.spool_batches += 1
         self._buffer.clear()
-        self.budget.refresh()
 
     # -- ingestion ----------------------------------------------------------
     def load_entries(self, raw: BinaryIO) -> None:
@@ -372,13 +538,12 @@ class JoinEngine:
                 self._commit()
                 inserts = 0
             if self._writes_since_refresh >= self._refresh_every:
-                # Fold SQLite's own pages into the budget as they grow.
-                self.finish()
-                self.budget.refresh()
+                # Fold SQLite's own pages into the budget as the index grows.
                 self._writes_since_refresh = 0
+                self._checkpoint(STAGE_INDEX)
         self._commit()
         self.finish()
-        self.budget.refresh()
+        self._checkpoint(STAGE_INDEX)
         self.stats.entry_bytes = reader.bytes_read
 
     def load_upstream(self, raw: BinaryIO) -> None:
@@ -407,12 +572,15 @@ class JoinEngine:
                 self._commit()
                 updates = 0
             if self._writes_since_refresh >= self._refresh_every:
-                self.finish()
-                self.budget.refresh()
                 self._writes_since_refresh = 0
+                self._checkpoint(STAGE_INDEX)
         self._commit()
         self._flush_buffer()
+        # Commit the final batch's call/index rows so SQLite flushes its pages
+        # to index.sqlite BEFORE the result phase measures remaining quota.
+        self._commit()
         self.finish()
+        self._checkpoint(STAGE_INDEX)
         self.stats.upstream_bytes = reader.bytes_read
 
     # -- result iteration ---------------------------------------------------
@@ -445,15 +613,19 @@ class JoinEngine:
                 yield rec["instance"], rec["status"]
 
     def finish(self) -> None:
+        """Fold the latest measured directory size into the reported peak."""
+        measured = self.budget.note()
         self.stats.temp_peak = max(
-            self.stats.temp_peak, self.budget.peak, self.budget.current
+            self.stats.temp_peak, self.budget.peak, measured
         )
 
     def close(self) -> None:
         if self._db is not None:
-            self._commit()
-            self._db.close()
-            self._db = None
+            try:
+                self._commit()
+            finally:
+                self._db.close()
+                self._db = None
 
     def cleanup(self) -> None:
         self.close()
