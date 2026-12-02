@@ -1,0 +1,22 @@
+services:
+  joinlog:
+    build: .
+    image: joinlog:local
+    container_name: joinlog
+    ports:
+      - "${JOINLOG_PORT:-8000}:8000"
+    environment:
+      JOINLOG_DATA_DIR: /data
+      PORT: "8000"
+      # Threads serve uploads/status; one join runs at a time in a worker.
+      GUNICORN_WORKERS: "1"
+    volumes:
+      - joinlog-data:/data
+    tmpfs:
+      # Container /tmp is only used by Werkzeug for oversized form parts;
+      # the run's own temp data lives on the joinlog-data volume.
+      - /tmp:size=64m
+    restart: unless-stopped
+
+volumes:
+  joinlog-data:

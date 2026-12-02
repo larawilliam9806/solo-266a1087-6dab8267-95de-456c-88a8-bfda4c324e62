@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block content %}
+  <section class="card" id="run" data-run-id="{{ run.id }}" data-done="{{ '1' if run.done else '0' }}">
+    <h2>查询 <code>{{ run.id[:8] }}</code></h2>
+    <p class="phase" id="phase">
+      {% if run.done and run.error %}失败{% elif run.done %}完成{% else %}{{ run.phase }}{% endif %}
+    </p>
+    {% if not run.done %}<div class="bar"><i></i></div>{% endif %}
+
+    {% if run.error %}
+      <div class="flash error" id="error">{{ run.error }}</div>
+      {% if published %}
+        <div class="flash warn">
+          上一份完整结果仍可下载：<a href="{{ url_for('latest_result') }}">join-result</a>
+          （{{ published.created }}，{{ published.result_bytes | filesize }}）
+        </div>
+      {% endif %}
+      <p><a href="{{ url_for('index') }}">返回重新发起查询</a></p>
+    {% elif run.done %}
+      <div class="flash ok">完整结果已生成，可以下载。</div>
+      <p><a class="button" href="{{ url_for('run_result', run_id=run.id) }}">下载结果 CSV（{{ run.result_human }}）</a></p>
+    {% endif %}
+
+    <dl class="stats" id="stats">
+      <div><dt>临时盘峰值</dt><dd id="temp-peak">{{ run.temp_peak_human }}</dd></div>
+      <div><dt>临时盘上限</dt><dd id="temp-limit">{{ run.temp_limit_human }}</dd></div>
+      <div><dt>内存记录数上限</dt><dd id="memory-records">{{ run.memory_records }}</dd></div>
+      <div><dt>结果大小</dt><dd id="result-size">{{ run.result_human }}</dd></div>
+      <div><dt>入口行数</dt><dd id="entry-rows">{{ run.stats.entry_rows or 0 }}</dd></div>
+      <div><dt>上游行数</dt><dd id="upstream-rows">{{ run.stats.upstream_rows or 0 }}</dd></div>
+      <div><dt>匹配调用数</dt><dd id="matched-calls">{{ run.stats.matched_calls or 0 }}</dd></div>
+      <div><dt>无匹配的入口</dt><dd id="unmatched-entries">{{ run.stats.unmatched_entries or 0 }}</dd></div>
+      <div><dt>暂存批次</dt><dd id="spool-writes">{{ run.stats.spool_batches or 0 }}</dd></div>
+      <div><dt>耗时</dt><dd id="elapsed">{{ run.elapsed }} s</dd></div>
+    </dl>
+
+    {% if run.done %}
+      <p><a href="{{ url_for('index') }}">返回首页</a></p>
+    {% endif %}
+  </section>
+
+  {% if published and (not run.done or run.error) %}
+    <section class="card" id="previous">
+      <h2>上一份完整结果</h2>
+      <p>{{ published.created }} · {{ published.result_bytes | filesize }} ·
+        <a href="{{ url_for('latest_result') }}">下载</a></p>
+    </section>
+  {% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const runEl = document.getElementById("run");
+  if (runEl && runEl.dataset.done !== "1") {
+    const id = runEl.dataset.runId;
+    const poll = async () => {
+      try {
+        const res = await fetch(`/runs/${id}/status?format=json`, {headers: {"Accept": "application/json"}});
+        if (!res.ok) return;
+        const data = await res.json();
+        const phase = document.getElementById("phase");
+        if (phase) phase.textContent = data.error ? "失败" : (data.done ? "完成" : data.phase);
+        const set = (key, value) => { const el = document.getElementById(key); if (el) el.textContent = value; };
+        set("temp-peak", data.temp_peak_human);
+        set("temp-limit", data.temp_limit_human);
+        set("memory-records", data.memory_records);
+        set("result-size", data.result_human);
+        set("entry-rows", data.stats.entry_rows || 0);
+        set("upstream-rows", data.stats.upstream_rows || 0);
+        set("matched-calls", data.stats.matched_calls || 0);
+        set("unmatched-entries", data.stats.unmatched_entries || 0);
+        set("spool-writes", data.stats.spool_batches || 0);
+        set("elapsed", data.elapsed + " s");
+        if (data.done) { window.location.reload(); return; }
+      } catch (err) { /* keep polling */ }
+      setTimeout(poll, 700);
+    };
+    setTimeout(poll, 500);
+  }
+  const form = document.getElementById("run-form");
+  if (form) {
+    form.addEventListener("submit", () => {
+      const btn = document.getElementById("run-submit");
+      btn.disabled = true;
+      btn.textContent = "正在上传…";
+      document.getElementById("run-hint").textContent = "上传完成后会跳转到进度页。";
+    });
+  }
+</script>
+{% endblock %}

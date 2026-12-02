@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block content %}
+  {% if error %}<div class="flash error"><strong>未能开始查询。</strong> {{ error }}</div>{% endif %}
+
+  <section class="card">
+    <h2>发起查询</h2>
+    <form method="post" action="{{ url_for('start_run') }}" enctype="multipart/form-data" id="run-form">
+      <div class="grid">
+        <label>
+          <span>入口文件（每行一个请求号）</span>
+          <input type="file" name="entries" accept=".csv,text/csv" required>
+        </label>
+        <label>
+          <span>上游文件（请求号, 实例, 状态）</span>
+          <input type="file" name="upstream" accept=".csv,text/csv" required>
+        </label>
+        <label>
+          <span>内存记录数上限</span>
+          <input type="number" name="memory_records" min="1" step="1" value="{{ default_memory }}" required>
+          <small>内存中最多缓冲的记录数；单请求调用超过它时会落到临时盘。</small>
+        </label>
+        <label>
+          <span>临时盘上限（MiB）</span>
+          <input type="number" name="temp_mb" min="1" step="1" value="{{ default_temp }}" required>
+          <small>本次运行的上传、索引、暂存和结果都计入此额度。</small>
+        </label>
+      </div>
+      <button type="submit" id="run-submit">开始查询</button>
+      <span class="hint" id="run-hint">两份文件各只顺读一遍；结果完整生成后才可下载。</span>
+    </form>
+  </section>
+
+  {% if active and not active.done %}
+    <section class="card" id="active-run">
+      <h2>正在执行</h2>
+      <p>查询 <code>{{ active.id[:8] }}</code> 正在进行，<a href="{{ url_for('run_status', run_id=active.id) }}">查看进度</a>。</p>
+    </section>
+  {% endif %}
+
+  <section class="card" id="published">
+    <h2>上一份完整结果</h2>
+    {% if published %}
+      <dl class="stats">
+        <div><dt>生成时间</dt><dd>{{ published.created }}</dd></div>
+        <div><dt>结果大小</dt><dd>{{ published.result_bytes | filesize }}</dd></div>
+        <div><dt>临时盘峰值</dt><dd>{{ published.temp_peak | filesize }} / 上限 {{ published.temp_limit | filesize }}</dd></div>
+        <div><dt>内存记录数</dt><dd>{{ published.memory_records }}</dd></div>
+        <div><dt>入口行数</dt><dd>{{ published.stats.entry_rows }}</dd></div>
+        <div><dt>无匹配的入口</dt><dd>{{ published.stats.unmatched_entries }}</dd></div>
+      </dl>
+      <p><a class="button" href="{{ url_for('latest_result') }}">下载完整结果 CSV</a></p>
+    {% else %}
+      <p class="muted">还没有已发布的结果。</p>
+    {% endif %}
+  </section>
+{% endblock %}
